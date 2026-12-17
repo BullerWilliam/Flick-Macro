@@ -1,6 +1,6 @@
 # Flick Macro
 
-Run [`FlickMacro.exe`](FlickMacro.exe), set the distance and delay, turn on the **Flick Macro** checkbox, then press Space while a Roblox Player window is active. The defaults are 80 px and 100 ms. Distance can be set from 1 to 1000 px, and delay from 1 to 10000 ms.
+Run [`FlickMacro.exe`](FlickMacro.exe), set the distance and delay, and turn on the **Flick Macro** checkbox. The defaults are 80 px and 100 ms. Distance can be set from 1 to 1000 px, and delay from 1 to 10000 ms. With **Hold Flicker** off, Space moves the cursor right, waits the selected delay, then returns. With **Hold Flicker** on, hold Space while Roblox Player is active to move right, then release Space to move left by the same distance.
 
 The executable is a self-contained Windows x64 build. The C# project is in [`FlickMacro`](FlickMacro/).
 

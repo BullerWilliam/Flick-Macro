@@ -15,6 +15,7 @@ public sealed class Form1 : Form
     private const uint MouseEventMove = 0x0001;
 
     private readonly CheckBox _toggle;
+    private readonly CheckBox _holdFlickerToggle;
     private readonly NumericUpDown _distanceInput;
     private readonly NumericUpDown _delayInput;
     private readonly Label _status;
@@ -22,13 +23,15 @@ public sealed class Form1 : Form
     private readonly System.Windows.Forms.Timer _statusTimer;
     private IntPtr _hookHandle;
     private bool _spaceDown;
+    private bool _holdFlickerActive;
+    private int _holdFlickerDistance;
     private int _flickInProgress;
 
     public Form1()
     {
         _hookProc = KeyboardHookCallback;
         Text = "Flick Macro";
-        ClientSize = new Size(360, 250);
+        ClientSize = new Size(360, 275);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -55,12 +58,30 @@ public sealed class Form1 : Form
         };
         _toggle.CheckedChanged += (_, _) => UpdateStatus();
 
+        _holdFlickerToggle = new CheckBox
+        {
+            Text = "Hold Flicker",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(235, 238, 244),
+            Location = new Point(25, 92),
+            UseVisualStyleBackColor = true
+        };
+        _holdFlickerToggle.CheckedChanged += (_, _) =>
+        {
+            if (!_holdFlickerToggle.Checked)
+            {
+                EndHoldFlicker();
+            }
+
+            UpdateStatus();
+        };
+
         var distanceLabel = new Label
         {
             Text = "Distance (px)",
             ForeColor = Color.FromArgb(235, 238, 244),
             AutoSize = true,
-            Location = new Point(25, 108)
+            Location = new Point(25, 133)
         };
 
         _distanceInput = new NumericUpDown
@@ -69,16 +90,16 @@ public sealed class Form1 : Form
             Maximum = 1000,
             Value = 80,
             Width = 100,
-            Location = new Point(230, 103),
+            Location = new Point(230, 128),
             TextAlign = HorizontalAlignment.Right
         };
 
         var delayLabel = new Label
         {
-            Text = "Delay (ms)",
+            Text = "Flick delay (ms)",
             ForeColor = Color.FromArgb(235, 238, 244),
             AutoSize = true,
-            Location = new Point(25, 150)
+            Location = new Point(25, 175)
         };
 
         _delayInput = new NumericUpDown
@@ -87,17 +108,17 @@ public sealed class Form1 : Form
             Maximum = 10000,
             Value = 100,
             Width = 100,
-            Location = new Point(230, 145),
+            Location = new Point(230, 170),
             TextAlign = HorizontalAlignment.Right
         };
 
         var hint = new Label
         {
-            Text = "Press Space while Roblox is active",
+            Text = "Hold Flicker keeps the cursor right until Space is released",
             ForeColor = Color.FromArgb(166, 175, 190),
             AutoSize = true,
             Font = new Font("Segoe UI", 8.5F),
-            Location = new Point(25, 185)
+            Location = new Point(25, 210)
         };
 
         _status = new Label
@@ -105,10 +126,10 @@ public sealed class Form1 : Form
             Text = "Macro off",
             ForeColor = Color.FromArgb(145, 153, 167),
             AutoSize = true,
-            Location = new Point(25, 215)
+            Location = new Point(25, 240)
         };
 
-        Controls.AddRange([title, _toggle, distanceLabel, _distanceInput, delayLabel, _delayInput, hint, _status]);
+        Controls.AddRange([title, _toggle, _holdFlickerToggle, distanceLabel, _distanceInput, delayLabel, _delayInput, hint, _status]);
 
         _statusTimer = new System.Windows.Forms.Timer { Interval = 800 };
         _statusTimer.Tick += (_, _) =>
@@ -118,19 +139,26 @@ public sealed class Form1 : Form
         };
 
         Shown += (_, _) => InstallKeyboardHook();
-        FormClosed += (_, _) => RemoveKeyboardHook();
+        FormClosed += (_, _) =>
+        {
+            EndHoldFlicker();
+            RemoveKeyboardHook();
+        };
     }
 
     private void UpdateStatus()
     {
         if (!_toggle.Checked)
         {
+            EndHoldFlicker();
             _status.Text = "Macro off";
             _status.ForeColor = Color.FromArgb(145, 153, 167);
             return;
         }
 
-        _status.Text = "On · waiting for Roblox + Space";
+        _status.Text = _holdFlickerToggle.Checked
+            ? "On · hold Space in Roblox to move, release to return"
+            : "On · waiting for Roblox + Space";
         _status.ForeColor = Color.FromArgb(115, 214, 157);
     }
 
@@ -165,13 +193,21 @@ public sealed class Form1 : Form
                 if (message is WmKeyUp or WmSysKeyUp)
                 {
                     _spaceDown = false;
+                    EndHoldFlicker();
                 }
                 else if (message is WmKeyDown or WmSysKeyDown && !_spaceDown)
                 {
                     _spaceDown = true;
                     if (_toggle.Checked && IsRobloxForeground())
                     {
-                        BeginFlick((int)_distanceInput.Value, (int)_delayInput.Value);
+                        if (_holdFlickerToggle.Checked)
+                        {
+                            BeginHoldFlicker((int)_distanceInput.Value);
+                        }
+                        else
+                        {
+                            BeginFlick((int)_distanceInput.Value, (int)_delayInput.Value);
+                        }
                     }
                 }
             }
@@ -221,6 +257,48 @@ public sealed class Form1 : Form
         _status.ForeColor = Color.FromArgb(115, 214, 157);
         _statusTimer.Stop();
         _ = Task.Run(() => PerformFlick(distance, delayMilliseconds));
+    }
+
+    private void BeginHoldFlicker(int distance)
+    {
+        if (Interlocked.CompareExchange(ref _flickInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        if (!SendMouseMove(distance))
+        {
+            Interlocked.Exchange(ref _flickInProgress, 0);
+            _status.Text = "Mouse input was blocked";
+            _status.ForeColor = Color.FromArgb(255, 170, 125);
+            return;
+        }
+
+        _holdFlickerDistance = distance;
+        _holdFlickerActive = true;
+        _status.Text = "Hold Flicker active · release Space to return";
+        _status.ForeColor = Color.FromArgb(115, 214, 157);
+        _statusTimer.Stop();
+    }
+
+    private void EndHoldFlicker()
+    {
+        if (!_holdFlickerActive)
+        {
+            return;
+        }
+
+        var movedBack = SendMouseMove(-_holdFlickerDistance);
+        _holdFlickerActive = false;
+        _holdFlickerDistance = 0;
+        Interlocked.Exchange(ref _flickInProgress, 0);
+
+        _status.Text = movedBack ? "Flick returned" : "Mouse return was blocked";
+        _status.ForeColor = movedBack
+            ? Color.FromArgb(115, 214, 157)
+            : Color.FromArgb(255, 170, 125);
+        _statusTimer.Stop();
+        _statusTimer.Start();
     }
 
     private void PerformFlick(int distance, int delayMilliseconds)
