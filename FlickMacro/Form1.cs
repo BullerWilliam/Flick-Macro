@@ -16,22 +16,30 @@ public sealed class Form1 : Form
 
     private readonly CheckBox _toggle;
     private readonly CheckBox _holdFlickerToggle;
+    private readonly CheckBox _spamFlickToggle;
     private readonly NumericUpDown _distanceInput;
     private readonly NumericUpDown _delayInput;
+    private readonly Label _hint;
     private readonly Label _status;
     private readonly HookProc _hookProc;
     private readonly System.Windows.Forms.Timer _statusTimer;
+    private readonly ManualResetEvent _spamFlickStopSignal = new(false);
+    private readonly object _spamMouseLock = new();
     private IntPtr _hookHandle;
     private bool _spaceDown;
     private bool _holdFlickerActive;
     private int _holdFlickerDistance;
+    private bool _spamCursorAtRight;
+    private bool _updatingModeToggles;
+    private int _spamFlickDistance;
+    private int _spamFlickRunning;
     private int _flickInProgress;
 
     public Form1()
     {
         _hookProc = KeyboardHookCallback;
         Text = "Flick Macro";
-        ClientSize = new Size(360, 275);
+        ClientSize = new Size(360, 300);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -56,7 +64,16 @@ public sealed class Form1 : Form
             Location = new Point(25, 64),
             UseVisualStyleBackColor = true
         };
-        _toggle.CheckedChanged += (_, _) => UpdateStatus();
+        _toggle.CheckedChanged += (_, _) =>
+        {
+            if (!_toggle.Checked)
+            {
+                StopSpamFlick();
+                EndHoldFlicker();
+            }
+
+            UpdateStatus();
+        };
 
         _holdFlickerToggle = new CheckBox
         {
@@ -66,22 +83,24 @@ public sealed class Form1 : Form
             Location = new Point(25, 92),
             UseVisualStyleBackColor = true
         };
-        _holdFlickerToggle.CheckedChanged += (_, _) =>
+        _spamFlickToggle = new CheckBox
         {
-            if (!_holdFlickerToggle.Checked)
-            {
-                EndHoldFlicker();
-            }
-
-            UpdateStatus();
+            Text = "Spam Flick",
+            AutoSize = true,
+            ForeColor = Color.FromArgb(235, 238, 244),
+            Location = new Point(25, 118),
+            UseVisualStyleBackColor = true
         };
+
+        _holdFlickerToggle.CheckedChanged += (_, _) => HandleModeToggleChanged(isHoldFlicker: true);
+        _spamFlickToggle.CheckedChanged += (_, _) => HandleModeToggleChanged(isHoldFlicker: false);
 
         var distanceLabel = new Label
         {
             Text = "Distance (px)",
             ForeColor = Color.FromArgb(235, 238, 244),
             AutoSize = true,
-            Location = new Point(25, 133)
+            Location = new Point(25, 154)
         };
 
         _distanceInput = new NumericUpDown
@@ -90,7 +109,7 @@ public sealed class Form1 : Form
             Maximum = 1000,
             Value = 80,
             Width = 100,
-            Location = new Point(230, 128),
+            Location = new Point(230, 149),
             TextAlign = HorizontalAlignment.Right
         };
 
@@ -99,7 +118,7 @@ public sealed class Form1 : Form
             Text = "Flick delay (ms)",
             ForeColor = Color.FromArgb(235, 238, 244),
             AutoSize = true,
-            Location = new Point(25, 175)
+            Location = new Point(25, 196)
         };
 
         _delayInput = new NumericUpDown
@@ -108,17 +127,17 @@ public sealed class Form1 : Form
             Maximum = 10000,
             Value = 100,
             Width = 100,
-            Location = new Point(230, 170),
+            Location = new Point(230, 191),
             TextAlign = HorizontalAlignment.Right
         };
 
-        var hint = new Label
+        _hint = new Label
         {
-            Text = "Hold Flicker keeps the cursor right until Space is released",
+            Text = "Press Space while Roblox is active",
             ForeColor = Color.FromArgb(166, 175, 190),
             AutoSize = true,
             Font = new Font("Segoe UI", 8.5F),
-            Location = new Point(25, 210)
+            Location = new Point(25, 230)
         };
 
         _status = new Label
@@ -126,10 +145,10 @@ public sealed class Form1 : Form
             Text = "Macro off",
             ForeColor = Color.FromArgb(145, 153, 167),
             AutoSize = true,
-            Location = new Point(25, 240)
+            Location = new Point(25, 260)
         };
 
-        Controls.AddRange([title, _toggle, _holdFlickerToggle, distanceLabel, _distanceInput, delayLabel, _delayInput, hint, _status]);
+        Controls.AddRange([title, _toggle, _holdFlickerToggle, _spamFlickToggle, distanceLabel, _distanceInput, delayLabel, _delayInput, _hint, _status]);
 
         _statusTimer = new System.Windows.Forms.Timer { Interval = 800 };
         _statusTimer.Tick += (_, _) =>
@@ -141,6 +160,7 @@ public sealed class Form1 : Form
         Shown += (_, _) => InstallKeyboardHook();
         FormClosed += (_, _) =>
         {
+            StopSpamFlick(updateStatus: false);
             EndHoldFlicker();
             RemoveKeyboardHook();
         };
@@ -148,6 +168,12 @@ public sealed class Form1 : Form
 
     private void UpdateStatus()
     {
+        _hint.Text = _spamFlickToggle.Checked
+            ? "Hold Space in Roblox to repeat flicks"
+            : _holdFlickerToggle.Checked
+                ? "Hold Space right; release to return left"
+                : "Press Space in Roblox for one flick";
+
         if (!_toggle.Checked)
         {
             EndHoldFlicker();
@@ -156,10 +182,199 @@ public sealed class Form1 : Form
             return;
         }
 
-        _status.Text = _holdFlickerToggle.Checked
-            ? "On · hold Space in Roblox to move, release to return"
-            : "On · waiting for Roblox + Space";
+        if (Volatile.Read(ref _spamFlickRunning) != 0)
+        {
+            _status.Text = "Spam Flick active · release Space to stop";
+        }
+        else if (_holdFlickerActive)
+        {
+            _status.Text = "Hold Flicker active · release Space to return";
+        }
+        else if (_spamFlickToggle.Checked)
+        {
+            _status.Text = "On · hold Space in Roblox to repeat flicks";
+        }
+        else if (_holdFlickerToggle.Checked)
+        {
+            _status.Text = "On · hold Space to move right, release to return";
+        }
+        else
+        {
+            _status.Text = "On · waiting for Roblox + Space";
+        }
+
         _status.ForeColor = Color.FromArgb(115, 214, 157);
+    }
+
+    private void HandleModeToggleChanged(bool isHoldFlicker)
+    {
+        if (_updatingModeToggles)
+        {
+            return;
+        }
+
+        if (isHoldFlicker && _holdFlickerToggle.Checked)
+        {
+            _updatingModeToggles = true;
+            _spamFlickToggle.Checked = false;
+            _updatingModeToggles = false;
+            StopSpamFlick();
+        }
+        else if (!isHoldFlicker && _spamFlickToggle.Checked)
+        {
+            _updatingModeToggles = true;
+            _holdFlickerToggle.Checked = false;
+            _updatingModeToggles = false;
+            EndHoldFlicker();
+        }
+        else if (isHoldFlicker)
+        {
+            EndHoldFlicker();
+        }
+        else
+        {
+            StopSpamFlick();
+        }
+
+        UpdateStatus();
+    }
+
+    private void BeginSpamFlick(int distance, int delayMilliseconds)
+    {
+        if (Interlocked.CompareExchange(ref _flickInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _spamFlickRunning, 1, 0) != 0)
+        {
+            Interlocked.Exchange(ref _flickInProgress, 0);
+            return;
+        }
+
+        _spamFlickDistance = distance;
+        _spamFlickStopSignal.Reset();
+        _status.Text = "Spam Flick active · release Space to stop";
+        _status.ForeColor = Color.FromArgb(115, 214, 157);
+        _statusTimer.Stop();
+        _ = Task.Run(() => SpamFlickLoop(distance, delayMilliseconds));
+    }
+
+    private void StopSpamFlick(bool updateStatus = true)
+    {
+        if (Interlocked.Exchange(ref _spamFlickRunning, 0) == 0)
+        {
+            return;
+        }
+
+        _spamFlickStopSignal.Set();
+        var movedBack = true;
+        lock (_spamMouseLock)
+        {
+            if (_spamCursorAtRight)
+            {
+                movedBack = SendMouseMove(-_spamFlickDistance);
+                _spamCursorAtRight = false;
+            }
+        }
+
+        if (updateStatus)
+        {
+            _status.Text = movedBack ? "Spam Flick stopped" : "Mouse return was blocked";
+            _status.ForeColor = movedBack
+                ? Color.FromArgb(166, 175, 190)
+                : Color.FromArgb(255, 170, 125);
+            _statusTimer.Stop();
+            _statusTimer.Start();
+        }
+    }
+
+    private void SpamFlickLoop(int distance, int delayMilliseconds)
+    {
+        var inputFailed = false;
+        try
+        {
+            while (Volatile.Read(ref _spamFlickRunning) != 0)
+            {
+                lock (_spamMouseLock)
+                {
+                    if (Volatile.Read(ref _spamFlickRunning) == 0)
+                    {
+                        break;
+                    }
+
+                    if (!SendMouseMove(distance))
+                    {
+                        inputFailed = true;
+                        break;
+                    }
+
+                    _spamCursorAtRight = true;
+                }
+
+                if (_spamFlickStopSignal.WaitOne(delayMilliseconds))
+                {
+                    break;
+                }
+
+                lock (_spamMouseLock)
+                {
+                    if (_spamCursorAtRight)
+                    {
+                        if (!SendMouseMove(-distance))
+                        {
+                            inputFailed = true;
+                            break;
+                        }
+
+                        _spamCursorAtRight = false;
+                    }
+                }
+
+                if (_spamFlickStopSignal.WaitOne(delayMilliseconds))
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            inputFailed = true;
+        }
+        finally
+        {
+            lock (_spamMouseLock)
+            {
+                if (_spamCursorAtRight)
+                {
+                    if (!SendMouseMove(-distance))
+                    {
+                        inputFailed = true;
+                    }
+
+                    _spamCursorAtRight = false;
+                }
+            }
+
+            Interlocked.Exchange(ref _spamFlickRunning, 0);
+            Interlocked.Exchange(ref _flickInProgress, 0);
+            _spamFlickStopSignal.Set();
+
+            if (inputFailed && !IsDisposed && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        _status.Text = "Mouse input was blocked";
+                        _status.ForeColor = Color.FromArgb(255, 170, 125);
+                    }));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
     }
 
     private void InstallKeyboardHook()
@@ -193,6 +408,7 @@ public sealed class Form1 : Form
                 if (message is WmKeyUp or WmSysKeyUp)
                 {
                     _spaceDown = false;
+                    StopSpamFlick();
                     EndHoldFlicker();
                 }
                 else if (message is WmKeyDown or WmSysKeyDown && !_spaceDown)
@@ -200,7 +416,11 @@ public sealed class Form1 : Form
                     _spaceDown = true;
                     if (_toggle.Checked && IsRobloxForeground())
                     {
-                        if (_holdFlickerToggle.Checked)
+                        if (_spamFlickToggle.Checked)
+                        {
+                            BeginSpamFlick((int)_distanceInput.Value, (int)_delayInput.Value);
+                        }
+                        else if (_holdFlickerToggle.Checked)
                         {
                             BeginHoldFlicker((int)_distanceInput.Value);
                         }
